@@ -2,6 +2,13 @@
 
 ## Unreleased (Paulpanther fork)
 
+### Security (ported from upstream v0.15.3 and v0.16.2)
+- Wrong static Bearer tokens are rate limited and logged like wrong passwords on the login page (GHSA-pvcr-c8hh-6qh3).
+- Unauthenticated requests can no longer exhaust memory with large bodies: POST /mcp checks the token before the body is read, OAuth bodies are capped at 64 KB (GHSA-fj8h-6r5f-7p47).
+- GET/DELETE on /mcp and POST /messages check the token; a known session id was enough before (upstream #97).
+- Changing `MCP_AUTH_TOKEN` signs every OAuth client out at the next start (#98); open sign-in pages can no longer block a new sign-in (#99).
+- Dependency updates: axios (GHSA-6746-99mh-37fc), @hono/node-server, hono, cross-spawn.
+
 ### Features
 - `search_notes`: full-text search across note contents with matching lines, regex, case, folder and tag options.
 - Private notes: frontmatter `private: true` (property configurable via `PRIVATE_PROPERTY`) hides a note from every tool, the index, backlinks, search and the conflict tools.

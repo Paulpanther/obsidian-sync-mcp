@@ -13,10 +13,11 @@
  * No external identity provider needed.
  */
 
-import { randomUUID, randomBytes, createHash, timingSafeEqual } from "crypto";
+import { randomUUID, randomBytes, createHash, scryptSync, timingSafeEqual } from "crypto";
 import { readFile, writeFile, mkdir, chmod } from "fs/promises";
 import { dirname } from "path";
 import type { Hono } from "hono";
+import { BodyTooLargeError, readBodyLimited } from "./body-limit.js";
 
 interface PendingAuth {
     clientId: string;
@@ -54,6 +55,8 @@ const BASE_LOCKOUT_MS = 5 * 1000; // 5 seconds, doubles each lockout
 const MAX_CLIENTS = 100;
 const MAX_PENDING = 100;
 const PENDING_TTL_MS = 10 * 60 * 1000; // 10 minutes
+/** The OAuth endpoints are open to anyone and read their body into memory; the largest real one is a registration of a few KB. */
+const MAX_OAUTH_BODY_BYTES = 64 * 1024;
 
 /**
  * Constant-time string comparison for secrets. Comparing SHA-256 digests gives
@@ -66,8 +69,15 @@ export function safeEqual(a: string, b: string): boolean {
     return timingSafeEqual(da, db);
 }
 
+/** `<salt>:<scrypt hash>` of the password, to tell after a restart whether it changed. */
+function passwordCheck(password: string, salt = randomBytes(16).toString("hex")): string {
+    return `${salt}:${scryptSync(password, salt, 32).toString("hex")}`;
+}
+
 export interface AuthHandle {
     validateToken: (auth: string | undefined) => boolean;
+    /** Whether the header carries an access token this server issued, even an expired one. */
+    issuedToken: (auth: string | undefined) => boolean;
     saveTokens: () => Promise<void>;
     loadTokens: () => Promise<boolean>;
     cleanup: () => void;
@@ -79,6 +89,7 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
     const tokens = new Map<string, TokenRecord>();
     const refreshTokens = new Map<string, TokenRecord>();
     const clients = new Map<string, RegisteredClient>();
+    const savedPasswordCheck = persistPath ? passwordCheck(password) : "";
 
     // Cleanup expired pending auths and CSRF tokens
     function cleanupPending() {
@@ -107,6 +118,7 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
             const activeTokens = [...tokens.entries()].filter(([, r]) => r.expiresAt > now);
             const activeRefresh = [...refreshTokens.entries()].filter(([, r]) => r.refreshExpiresAt > now);
             const data = JSON.stringify({
+                passwordCheck: savedPasswordCheck,
                 tokens: Object.fromEntries(activeTokens),
                 refreshTokens: Object.fromEntries(activeRefresh),
                 clients: Object.fromEntries(clients),
@@ -145,6 +157,23 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
             token_endpoint_auth_methods_supported: ["client_secret_post", "none"],
             scopes_supported: ["mcp"],
         });
+    });
+
+    app.use("/oauth/*", async (c, next) => {
+        if (c.req.method === "POST") {
+            // Closing the connection stops the rest of the body from being read.
+            const tooLarge = () => c.json({ error: "invalid_request", error_description: "Request body too large" }, 413, { Connection: "close" });
+            // Refused from the header alone when it says so, else cut off while reading.
+            if (Number(c.req.header("content-length")) > MAX_OAUTH_BODY_BYTES) return tooLarge();
+            try {
+                const body = await readBodyLimited(c.req.raw.body, MAX_OAUTH_BODY_BYTES);
+                c.req.raw = new Request(c.req.raw.url, { method: "POST", headers: c.req.raw.headers, body });
+            } catch (err) {
+                if (err instanceof BodyTooLargeError) return tooLarge();
+                throw err;
+            }
+        }
+        await next();
     });
 
     // --- Dynamic Client Registration (RFC 7591) ---
@@ -248,7 +277,13 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
 
         cleanupPending();
         if (pendingAuths.size >= MAX_PENDING) {
-            return c.text("Too many pending authorizations", 429);
+            // Anyone can open sign-in pages, so refusing new ones would let a
+            // stranger keep the owner out. Drop the oldest page still waiting
+            // for the password instead (a Map iterates in insertion order).
+            const oldest = [...pendingAuths.values()].find((p) => !p.approved);
+            if (!oldest) return c.text("Too many pending authorizations", 429);
+            pendingAuths.delete(oldest.code);
+            csrfTokens.delete(oldest.code);
         }
 
         const code = randomBytes(32).toString("hex");
@@ -476,6 +511,17 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
             return true;
         },
 
+        issuedToken(authHeader: string | undefined): boolean {
+            if (!authHeader?.startsWith("Bearer ")) return false;
+            const token = authHeader.slice(7);
+            if (!/^[0-9a-f]{64}$/.test(token)) return false;
+            if (tokens.has(token)) return true;
+            // An expired access token leaves `tokens` but stays on its refresh
+            // record until that refresh token is used or expires.
+            for (const r of refreshTokens.values()) if (r.accessToken === token) return true;
+            return false;
+        },
+
         async saveTokens(): Promise<void> {
             await persist();
         },
@@ -497,6 +543,16 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
                 const raw = await readFile(persistPath, "utf-8");
                 const data = JSON.parse(raw);
                 const now = Date.now();
+                // Tokens were issued for the password they were saved with, so
+                // changing MCP_AUTH_TOKEN signs every client out. Registrations
+                // stay: clients keep their client_id and only log in again.
+                // A file from before this check has none, and is kept.
+                const check = data.passwordCheck;
+                const changed = typeof check === "string" && !safeEqual(check, passwordCheck(password, check.split(":")[0]));
+                if (changed) {
+                    data.tokens = data.refreshTokens = {};
+                    console.log("MCP_AUTH_TOKEN changed: saved OAuth tokens dropped, clients must sign in again.");
+                }
                 for (const [k, v] of Object.entries(data.tokens ?? {})) {
                     const record = v as TokenRecord;
                     if (record.accessToken && record.refreshToken && record.expiresAt > now) tokens.set(k, record);
@@ -509,6 +565,8 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
                     const client = v as RegisteredClient;
                     if (client.clientId && client.redirectUris) clients.set(k, client);
                 }
+                // So going back to the old password doesn't bring them back.
+                if (changed) await persist();
                 console.log(`Auth tokens loaded from disk (${tokens.size} sessions).`);
                 return tokens.size > 0;
             } catch {

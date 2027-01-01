@@ -5,6 +5,8 @@ import { watch, readFileSync, statSync } from "fs";
 import { stat } from "fs/promises";
 import { setGlobalLogFunction, LEVEL_INFO } from "octagonal-wheels/common/logger";
 import { mountPasswordAuth, safeEqual } from "./auth.js";
+import { BearerGuard } from "./bearer-guard.js";
+import { gateSessionRoutes, type Authorize } from "./request-gate.js";
 import { SearchIndex } from "./search.js";
 import { applyIndexChange } from "./index-sync.js";
 import { buildAllowedHosts, isHostAllowed, isOriginAllowed } from "./host-guard.js";
@@ -277,25 +279,34 @@ const serverOptions: ConstructorParameters<typeof FastMCP>[0] = {
 // Auth
 import type { AuthHandle } from "./auth.js";
 let auth: AuthHandle | null = null;
+/** Throws the Response to send when the request may not use the MCP transport. */
+let authorize: Authorize;
+const MCP_ENDPOINT = "/mcp";
 
 if (AUTH_TOKEN) {
-    serverOptions.authenticate = async (req: import("http").IncomingMessage) => {
+    const bearerGuard = new BearerGuard(AUTH_TOKEN);
+    authorize = async (req) => {
         const header = req.headers["authorization"];
-        // Accept static Bearer token (for curl, MCP Inspector, custom agents)
-        const expected = `Bearer ${AUTH_TOKEN}`;
-        if (header && safeEqual(header, expected)) {
-            return { authenticated: true };
-        }
-        // Accept OAuth-issued tokens (for Claude Web/Desktop/Mobile)
-        if (auth?.validateToken(header)) {
-            return { authenticated: true };
-        }
+        // Accept OAuth-issued tokens (for Claude Web/Desktop/Mobile), even
+        // while the static token is locked out.
+        if (auth?.validateToken(header)) return;
+        // Accept static Bearer token (for curl, MCP Inspector, custom agents),
+        // with the same lockout as the password page (upstream GHSA-pvcr-c8hh-6qh3).
+        // While locked it isn't compared, so a guess learns nothing.
         // RFC 9728: point strict clients (e.g. Gemini) at the resource
         // metadata; Claude probes /.well-known directly but others rely on this.
-        throw new Response("Unauthorized", {
-            status: 401,
-            headers: { "WWW-Authenticate": `Bearer resource_metadata="${BASE_URL}/.well-known/oauth-protected-resource"` },
-        });
+        const wwwAuthenticate = `Bearer resource_metadata="${BASE_URL}/.well-known/oauth-protected-resource"`;
+        const guess = bearerGuard.counts(header, auth?.issuedToken(header) ?? false);
+        const retryAfterMs = bearerGuard.retryAfterMs();
+        if (retryAfterMs > 0 && guess) {
+            // 401, not 429: MCP clients re-authorize on a 401 only.
+            const seconds = Math.ceil(retryAfterMs / 1000);
+            throw new Response(`Too many failed attempts. Try again in ${seconds} seconds.`, { status: 401, headers: { "Retry-After": String(seconds), "WWW-Authenticate": wwwAuthenticate } });
+        }
+        const expected = `Bearer ${AUTH_TOKEN}`;
+        if (header && safeEqual(header, expected)) return;
+        if (guess) bearerGuard.fail();
+        throw new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": wwwAuthenticate } });
     };
     console.log("Auth enabled (password-gated OAuth).");
 } else {
@@ -305,7 +316,7 @@ if (AUTH_TOKEN) {
     // the browser still sends the attacker's hostname in Host. Defaults to
     // localhost; MCP_ALLOWED_HOSTS extends it for legit LAN/private-network use.
     const allowedHosts = buildAllowedHosts(process.env.MCP_ALLOWED_HOSTS);
-    serverOptions.authenticate = async (req: import("http").IncomingMessage) => {
+    authorize = async (req) => {
         // Host check defeats DNS rebinding; Origin check defeats a direct
         // cross-origin browser fetch to loopback (the transport sends wildcard CORS).
         if (!isHostAllowed(req.headers["host"], allowedHosts)) {
@@ -314,7 +325,6 @@ if (AUTH_TOKEN) {
         if (!isOriginAllowed(req.headers["origin"], allowedHosts)) {
             throw new Response("Forbidden: cross-origin request rejected", { status: 403 });
         }
-        return { authenticated: true };
     };
     console.log(`Auth disabled — accepting only local Host/Origin headers: ${[...allowedHosts].join(", ")}. Set MCP_ALLOWED_HOSTS to add hosts, or MCP_AUTH_TOKEN for authenticated remote access.`);
     const host = process.env.HOST ?? "0.0.0.0";
@@ -322,6 +332,14 @@ if (AUTH_TOKEN) {
         console.warn("WARNING: No authentication and listening on all interfaces. Browser attacks (DNS rebinding and cross-origin fetch) are blocked by the Host/Origin checks, but any non-browser client that can reach this port has full vault access. Set MCP_AUTH_TOKEN, or HOST=127.0.0.1 to bind to loopback only.");
     }
 }
+
+serverOptions.authenticate = async (req: import("http").IncomingMessage) => {
+    await authorize(req);
+    return { authenticated: true };
+};
+// fastmcp calls authenticate on POST /mcp (after reading the body) and new
+// sessions only; request-gate.ts checks the token first on every transport route.
+gateSessionRoutes(authorize, MCP_ENDPOINT);
 
 const server = new FastMCP(serverOptions);
 
@@ -376,7 +394,7 @@ setInterval(async () => {
 // --- Start server ---
 server.start({
     transportType: "httpStream",
-    httpStream: { port: PORT, endpoint: "/mcp", host: process.env.HOST ?? "0.0.0.0" },
+    httpStream: { port: PORT, endpoint: MCP_ENDPOINT, host: process.env.HOST ?? "0.0.0.0" },
 });
 console.log(`obsidian-sync-mcp v${process.env.npm_package_version ?? "unknown"} listening on port ${PORT}`);
 
